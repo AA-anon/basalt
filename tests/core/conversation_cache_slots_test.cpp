@@ -20,6 +20,44 @@ void conversation_cache_slot_cases(const std::vector<int64_t>& a, const std::vec
         check(off.clear() > 0 && off.slot_size() == 0 && off.slot_bytes() == 0 && off.size() == 0,
               "a clear drops the idle slots' conversations too");
     }
+    {   // the bytes the cache destroys come back to its caller (#2568): what reached the allocator, not what a
+        // take handed to a session or a spill handed to the tier below.
+        auto kv = [](size_t n) {
+            std::vector<ConversationKv> v(2);
+            for (auto& l : v) l.k.resize(n, 1);
+            return v;
+        };
+        ConversationCache off(0, 4);
+        const size_t one = image({1, 2, 3}).bytes();
+        off.put_slot(image({1, 2, 3}), 1);
+        check(off.take_freed() == 0, "a park that destroys nothing frees nothing");
+        off.put_slot(image({9, 8, 7}), 1);   // past keep=1: the first park dies
+        check(off.take_freed() == one, "an evicted park's bytes reach the release caller");
+        const size_t short4 = image({4, 4, 4, 1}).bytes();
+        off.put_slot(image({4, 4, 4, 1}), 1);   // the {9,8,7} park dies with it
+        check(off.take_freed() == one, "the second keep-overflow eviction counts too");
+        off.put_slot(image({4, 4, 4, 1, 5}), 1);   // the same conversation's longer copy supersedes the shorter
+        check(off.take_freed() == short4, "a superseded copy's bytes reach the release caller");
+        const auto m = off.best(std::vector<int64_t>{4, 4, 4, 1, 5}, {}, true);
+        auto back = off.take(m.index);
+        check(off.take_freed() == 0, "a take hands the bytes to the session and frees nothing");
+        ConversationCache with(1 << 20, 4);   // retaining is a budgeted-cache thing
+        const int marker = 0, other = 0;
+        with.retain(kv(152), 16, {}, &marker);
+        const size_t retained = with.retained_bytes();
+        check(retained > 0 && with.take_freed() == 0, "retaining counts no free");
+        with.drop_reuse_unless(&other);   // another owner arrives: the retained buffers die
+        check(with.take_freed() == retained, "a shed retained set counts its bytes");
+        off.put_slot(image({1, 2, 3}), 1);
+        check(off.drop_untiered_park() && off.take_freed() == one, "untiered eviction counts its destroyed image");
+        off.put_slot(image({1, 2, 3}), 1);
+        off.clear();
+        check(off.take_freed() == one, "clear counts destroyed images");
+        off.set_spill(true);
+        off.put_slot(image({1, 2, 3}), 1);
+        off.clear();
+        check(off.take_freed() == 0 && off.take_spilled().size() == 1, "clear moving a park to disk frees nothing");
+    }
     {   // one slot, no budget: a side request displaces the conversation, the next turn takes it back, the side one waits
         ConversationCache off(0, 4);
         const std::vector<int32_t> next{1, 2, 3, 4, 5};
@@ -658,6 +696,32 @@ void conversation_cache_slot_cases(const std::vector<int64_t>& a, const std::vec
         cache.clear();
         check(cache.locked_bytes() == 0 && g_unlocked == both / 2,
               "clearing the tier hands back every lock it held");
+    }
+    {   // what the cap and the OS leave unlocked counts itself instead of vanishing
+        g_locked = g_unlocked = 0;
+        const size_t kv = 64 << 10, both = 2 * kv;
+        ConversationCache capped(1 << 20, 4);
+        capped.set_lock(&kFakeLock, kv);                  // the cap holds one buffer's worth
+        check(capped.put(kv_image({1, 2}, kv)), "park an image under a tight cap");
+        check(capped.locked_bytes() == kv && capped.lock_skipped_bytes() == kv,
+              "the cap's leftover counts as skipped, not lost");
+        ConversationCache halved(1 << 20, 4);
+        halved.set_lock(&kHalfLock, both);                // the OS takes half of each range
+        check(halved.put(kv_image({3, 4}, kv)), "park an image the OS only half-locks");
+        check(halved.locked_bytes() == kv && halved.lock_skipped_bytes() == kv,
+              "a partial lock's remainder counts as skipped too");
+    }
+    {   // a park reports the lock IT got, not the tier's total moved by the eviction the same park made
+        g_locked = g_unlocked = 0;
+        const size_t kv = 64 << 10, both = 2 * kv;
+        ConversationCache tight(both + both / 2 - 1, 4);   // room for one park, not for that park and a smaller one
+        tight.set_lock(&kFakeLock, 1 << 20);               // the cap never bites: the older lock goes back by eviction
+        check(tight.put_slot(kv_image({1, 2}, kv), 1).locked == both, "the first park locks all of its own K/V");
+        const auto small = tight.put_slot(kv_image({3}, kv / 2), 1);   // it evicts the locked one on its way in
+        check(small.locked == both / 2 && small.skipped == 0,
+              "the park that handed back a bigger lock still reports only what it locked itself");
+        check(tight.locked_bytes() == both / 2 && tight.lock_skipped_bytes() == 0,
+              "the tier keeps the smaller image's lock after the eviction: its total moved the other way");
     }
     {   // the ceiling is read for every park: what the machine spares at one instant is not what it spares later
         g_locked = g_unlocked = 0;
