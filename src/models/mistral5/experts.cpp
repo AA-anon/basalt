@@ -255,6 +255,7 @@ struct TierExperts::Impl {
         if (incremental) seen_res = res;
         else remember();
         residency.commit(tab_n(), next_on_card);
+        off = !residency.all_on_card;
         mtp_on_card = 0;
         if (n_layers == learn_layers + 1) {
             const size_t base = (size_t) learn_layers * n_expert;
@@ -440,12 +441,12 @@ std::unique_ptr<TierExperts> TierExperts::make(const Mistral5Model& m, core::Exp
             p.copies.enable(bytes);
     }
     // the hand-off stays up even with every expert on the card: SLEEP gives the card's copies back
-    p.off = true;
-    if (p.off) {
-        p.server = std::thread([&p] { p.serve(); });
+    p.server = std::thread([&p] { p.serve(); });
+    if (!p.off)
+        basalt::log::info("basalt mistral5", "experts: all on the card (doorbell standby)");
+    else
         basalt::log::info("basalt mistral5", "experts: the card's from its tables, the others through the doorbell (%d pool workers%s)",
                           tier.pool()->workers(), tier.peer() ? ", beside the second card's" : "");
-    }
     return out;
 }
 
@@ -475,8 +476,8 @@ int32_t* TierExperts::choices(int l, int rows) const {
 
 bool TierExperts::begin_window(cudaStream_t stream, std::string& err, bool draft) {
     Impl& p = *impl_;
-    if (!p.off) return true;
     if (failed(err)) return false;
+    if (!p.off && p.tables) return true;
     p.nap.wake();
     if (draft) {
         const uint32_t before = p.copies.ready();
@@ -556,14 +557,12 @@ void TierExperts::issue_copies() {
 
 void TierExperts::end_window(int rows, cudaStream_t stream) {
     Impl& p = *impl_;
-    if (!p.off) return;
+    if (!finish_peer_window(p, stream)) {
+        p.tier->record_resident_routes((int64_t) rows * p.k * p.learn_layers);
+        return;
+    }
     p.log_rows = rows;
     p.log_copies = p.copies.ready();
-    if (p.direct_on) {
-        if (std::string e; !p.pd->settle(e)) p.fail(e);
-        p.pd->end(stream);
-        p.direct_on = false;
-    }
     std::fill(p.row_kept.begin(), p.row_kept.end(), (uint8_t) 0);
     if (const cudaError_t ce = cudaMemcpyAsync(p.h_log, p.d_log, p.log_bytes(rows), cudaMemcpyDeviceToHost, stream);
         ce != cudaSuccess)
@@ -580,7 +579,6 @@ void TierExperts::settle_rows(int row0, int kept) {
 
 bool TierExperts::prompt_begin(cudaStream_t stream, std::string& err) {
     Impl& p = *impl_;
-    if (!p.off) return true;
     if (failed(err)) return false;
     if (p.tier->reads_open()) {
         if (!p.learn(err, /*wait_merge=*/false)) {
